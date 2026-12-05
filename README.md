@@ -1,3 +1,5 @@
+![immich-setup](banner.svg)
+
 # immich-setup
 
 An interactive, menu-driven Bash script that installs and maintains
