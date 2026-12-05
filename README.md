@@ -42,7 +42,7 @@ to, and Immich can never accidentally write photos to the VM's local disk.
 
 ```bash
 su -        # or: sudo -i
-curl -fsSLO https://raw.githubusercontent.com/<your-user>/immich-setup/main/immich-setup.sh
+curl -fsSLO https://raw.githubusercontent.com/MorphyDK/immich-setup/main/immich-setup.sh
 bash immich-setup.sh
 ```
 
