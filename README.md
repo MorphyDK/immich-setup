@@ -25,8 +25,12 @@ to, and Immich can never accidentally write photos to the VM's local disk.
 - **Immich version pinned** in `.env` (`IMMICH_VERSION=vX.Y.Z`), with a random
   database password generated at install.
 - **Controlled updates** from the menu: shows installed vs. latest version,
-  reminds you to read the release notes and take a VM backup, backs up `.env`
-  and `docker-compose.yml`, and rolls the files back if the update fails.
+  reminds you to read the release notes and take a VM backup, copies the
+  database first, and only reports success when the new version answers.
+- **Automatic database conversion** when a new Immich release needs a newer
+  PostgreSQL, such as v4 (PostgreSQL 14 to 19).
+- **Rollback** of both the config files and the database if an update fails or
+  is interrupted.
 
 ## Requirements
 
@@ -64,10 +68,11 @@ Settings are saved to `/etc/immich-setup.conf`.
 | 2 | Set up the NFS photo library (test mount, fstab, network fix, Docker dependency) |
 | 3 | Install Immich (latest release, version pinned) |
 | 4 | Status: mount, Docker hold state, pinned version, containers |
-| 5 | Update Immich (controlled, with backup and rollback of config files) |
+| 5 | Update Immich (controlled, with database conversion and rollback) |
 | 6 | Show Immich server logs |
 | 7 | Docker hold on/off, or update Docker now and hold it again |
-| 8 | Start / stop / restart Immich |
+| 8 | Start / stop / restart Immich (restart also applies changes in `.env`) |
+| 9 | Delete old database copies left by updates |
 | 0 | Exit |
 
 Default paths:
@@ -78,7 +83,36 @@ Default paths:
 | Compose + `.env` | `/opt/immich` |
 | Postgres data | `/opt/immich/postgres` |
 
+## How an update works (menu 5)
+
+1. The new images are downloaded while Immich is still running. If that fails,
+   nothing has changed.
+2. Free disk space is checked. An update needs room for a copy of the database,
+   and for a second copy if the database must be converted.
+3. Immich stops, and the database folder is copied to
+   `<database folder>-backup-<date>`.
+4. If the new release uses a newer PostgreSQL, the database is converted with
+   [Immich's own `-upgrade` image](https://immich.app/blog/v4-migration). The
+   script then goes back to the normal image.
+5. Immich starts, and the script waits until the new version answers. If it
+   does not, you are asked whether to roll back.
+
+Check your photos for a few days, then delete the old copies with menu 9.
+
+The update replaces `docker-compose.yml` with the new release's file. Put your
+own changes in `/opt/immich/docker-compose.override.yml`, which is never touched.
+
+**Updating the script itself:** download it again as in Quick start. Your
+settings are kept in `/etc/immich-setup.conf`.
+
 ## Troubleshooting
+
+### Immich stopped working after updating to v4 with an older version of this script
+
+If `docker logs immich_postgres` says `Found PostgreSQL 14 ... but no cluster`,
+the database was never converted. Your data is still there. Back up the VM,
+download the current script and choose menu 5. It detects this and converts the
+database.
 
 ### Smart Search / face models fail to download ("Connection refused")
 

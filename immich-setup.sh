@@ -36,6 +36,7 @@ EOF
 
 FSTAB_TAG="# immich-setup: NFS photo library (managed by immich-setup.sh)"
 GH_API="https://api.github.com/repos/immich-app/immich/releases/latest"
+GH_LATEST="https://github.com/immich-app/immich/releases/latest"
 GH_DL="https://github.com/immich-app/immich/releases/download"
 
 # ---------- colours ----------
@@ -64,7 +65,9 @@ vm_ip() { hostname -I 2>/dev/null | awk '{print $1}'; }
 
 latest_tag() { # works whether GitHub returns pretty or single-line JSON
     local t
-    t=$(curl -fsSL "$GH_API" | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed -E 's/.*"([^"]*)"$/\1/')
+    t=$(curl -fsSL -m 20 "$GH_API" 2>/dev/null | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed -E 's/.*"([^"]*)"$/\1/')
+    # the API has an hourly limit per IP address; the web page redirects to the same tag
+    [[ -n "$t" ]] || t=$(curl -fsSLI -m 20 -o /dev/null -w '%{url_effective}' "$GH_LATEST" 2>/dev/null | sed 's|.*/||')
     [[ "$t" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] && echo "$t"   # only accept vX.Y.Z
 }
 
@@ -276,6 +279,12 @@ install_immich() {
         info "Use menu item 5 to update instead."; pause; return
     fi
 
+    # a new install gets a new password, which an existing database would reject
+    if [[ -n "$(ls -A "$DB_DIR" 2>/dev/null)" ]]; then
+        err "$DB_DIR is not empty. It may hold the database of an earlier install."
+        info "Move that folder away, or choose another database folder in S) Settings."; pause; return
+    fi
+
     info "Looking up the latest Immich release..."
     local tag; tag=$(latest_tag)
     [[ -n "$tag" ]] || { err "Could not reach GitHub."; pause; return; }
@@ -301,10 +310,11 @@ install_immich() {
     ok ".env written (version pinned to ${tag}, DB on local disk, photos on NFS)"
 
     info "Pulling images (this takes a few minutes)..."
-    compose pull || { err "Pull failed"; pause; return; }
-    compose up -d || { err "Start failed"; pause; return; }
-    echo
-    ok "Immich is starting. Give it ~1 minute, then open:"
+    compose pull || { err "Pull failed. Run menu 3 again."; rm -f "$IMMICH_DIR/.env" "$IMMICH_DIR/docker-compose.yml"; pause; return; }
+    compose up -d || { err "Start failed. Look at the logs (menu 6), then start again with menu 8."; pause; return; }
+    info "Waiting for Immich to answer..."
+    wait_immich "$tag" 10 || { pause; return; }
+    ok "Immich ${tag} is running. Open:"
     echo "     ${W}http://$(vm_ip):2283${N}   (first visit = create the admin account)"
     pause
 }
@@ -334,6 +344,10 @@ status() {
     echo; echo "${W}--- Immich ---${N}"
     if [[ -f "$IMMICH_DIR/.env" ]]; then
         info "Pinned version: ${W}$(get_env IMMICH_VERSION)${N}"
+        info "Database: PostgreSQL $(db_disk_major) in $(db_dir)"
+        [[ "$(db_image "$IMMICH_DIR/docker-compose.yml")" == *-upgrade* ]] && \
+            warn "The database runs on the temporary '-upgrade' image. Menu 5 can switch it."
+        [[ -f "$(update_marker)" ]] && err "An update was interrupted. Choose menu 5."
         compose ps --format "table {{.Name}}\t{{.Status}}"
         echo "     Web: ${W}http://$(vm_ip):2283${N}"
     else
@@ -344,45 +358,316 @@ status() {
 
 # =============================================================================
 # 5) Update Immich (controlled)
+#
+#  A new Immich release can bring a new PostgreSQL major version (v4 went from
+#  14 to 19). PostgreSQL never converts old data by itself, so the update:
+#    - compares the database on disk with the database image in the new release
+#    - stops Immich and copies the database folder before anything touches it
+#    - converts the database with Immich's own "-upgrade" image when needed
+#    - reports success only when the new version really answers
+#    - can put the files AND the database back if something fails
 # =============================================================================
+DB_IMAGE_RE='ghcr\.io/immich-app/postgres:'
+
+db_dir() { # database folder as Docker Compose sees it (.env wins over settings)
+    local d; d=$(get_env DB_DATA_LOCATION); d="${d:-$DB_DIR}"
+    d="${d%\"}"; d="${d#\"}"
+    [[ "$d" == /* ]] || d="$IMMICH_DIR/${d#./}"
+    echo "${d%/}"
+}
+
+db_disk_major() { # PostgreSQL major version of the data on disk ("" = none)
+    # PostgreSQL 18+ keeps its data in a subfolder (postgres/19), older versions
+    # directly in the database folder. The subfolder is the one in use.
+    local d f best=""; d=$(db_dir)
+    for f in "$d"/[0-9][0-9]/PG_VERSION; do
+        [[ -s "$f" ]] && best=$(<"$f")
+    done
+    [[ -z "$best" && -s "$d/PG_VERSION" ]] && best=$(<"$d/PG_VERSION")
+    echo "$best"
+}
+
+db_image() { # db_image FILE -> the Immich database image in a compose file
+    grep -E "^[[:space:]]*image:[[:space:]]*[\"']?${DB_IMAGE_RE}" "$1" 2>/dev/null \
+        | head -1 | sed -E "s/^[[:space:]]*image:[[:space:]]*//; s/[\"']//g; s/[[:space:]].*//"
+}
+
+db_image_major() { db_image "$1" | sed -nE 's/^[^:]*:([0-9]+)-.*/\1/p'; }
+
+plain_db_image()   { sed -E "s#(${DB_IMAGE_RE}[^@[:space:]\"']*)-upgrade(@sha256:[0-9a-f]+)?#\1#" "$1"; }
+upgrade_db_image() { sed -E "s#(${DB_IMAGE_RE}[^@[:space:]\"']*)(@sha256:[0-9a-f]+)?#\1-upgrade#" "$1"; }
+
+free_kb() { df -Pk "$1" | awk 'NR==2{print $4}'; }
+gib()     { awk -v k="$1" 'BEGIN{printf "%.1f GiB", k/1048576}'; }
+
+crash_looping() { # crash_looping SERVICE MAX -> 0 if it restarted MAX times or more
+    local id n; id=$(compose ps -aq "$1" 2>/dev/null | head -1)
+    [[ -n "$id" ]] || return 1
+    n=$(docker inspect -f '{{.RestartCount}}' "$id" 2>/dev/null)
+    [[ "${n:-0}" -ge "$2" ]]
+}
+
+wait_db() { # wait_db MAJOR MINUTES -> 0 when that PostgreSQL version answers
+    local end=$((SECONDS + $2 * 60)) user db v
+    user=$(get_env DB_USERNAME); db=$(get_env DB_DATABASE_NAME)
+    while (( SECONDS < end )); do
+        v=$(compose exec -T database psql -U "${user:-postgres}" -d "${db:-immich}" -Atc 'show server_version_num' 2>/dev/null </dev/null)
+        [[ "$v" =~ ^[0-9]+$ && $((v / 10000)) -eq "$1" ]] && { echo; return 0; }
+        crash_looping database 3 && break
+        printf '.'; sleep 3
+    done
+    echo; err "The database did not come up as PostgreSQL $1. Last log lines:"
+    compose logs --no-log-prefix --tail=20 database
+    return 1
+}
+
+wait_immich() { # wait_immich TAG MINUTES -> 0 when the web server answers as TAG
+    local end=$((SECONDS + $2 * 60)) addr json v
+    while (( SECONDS < end )); do
+        addr=$(compose port immich-server 2283 2>/dev/null | head -1 | sed -E 's/^(0\.0\.0\.0|\[::\]):/127.0.0.1:/')
+        json=""
+        [[ -n "$addr" ]] && json=$(curl -fsS -m 5 --noproxy '*' "http://$addr/api/server/version" 2>/dev/null)
+        if [[ -n "$json" ]]; then
+            v=$(for k in major minor patch; do
+                    grep -oE "\"$k\"[[:space:]]*:[[:space:]]*[0-9]+" <<<"$json" | grep -oE '[0-9]+$'
+                done | paste -sd.)
+            # a tag like "v4" or "release" has no exact version to compare with
+            if [[ "v$v" == "$1" || ! "$1" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo; return 0; fi
+        fi
+        crash_looping immich-server 5 && break
+        printf '.'; sleep 3
+    done
+    echo; err "Immich ${1} did not start correctly. Last log lines:"
+    compose logs --no-log-prefix --tail=20 immich-server
+    return 1
+}
+
+update_marker() { echo "$IMMICH_DIR/.update-in-progress"; }
+
+rollback_update() { # put back the files and database from before the update
+    local ts old new d bk
+    read -r ts old new < "$(update_marker)" || return 1
+    d=$(db_dir); bk="$d-backup-$ts"
+    info "Rolling back from ${new} to ${old}..."
+    compose down -t 60 || { err "Could not stop the containers. Nothing was rolled back."; return 1; }
+    # The database is only ever changed after a complete copy exists, so no
+    # copy means it is still untouched.
+    if [[ -d "$bk" ]]; then
+        if mountpoint -q "$d"; then
+            find "$d" -mindepth 1 -maxdepth 1 ! -name lost+found -exec rm -rf {} + && cp -a "$bk/." "$d/"
+        else
+            mv "$d" "$d-failed-$ts" && mv "$bk" "$d"
+        fi || { err "Could not put the database back. The copy is in $bk, do not delete it."; return 1; }
+        ok "Database restored to the state before the update."
+    else
+        rm -rf "$bk.partial"
+    fi
+    cp "$IMMICH_DIR/.env.bak-$ts" "$IMMICH_DIR/.env" \
+        && cp "$IMMICH_DIR/docker-compose.yml.bak-$ts" "$IMMICH_DIR/docker-compose.yml" \
+        || { err "Could not restore .env / docker-compose.yml (*.bak-$ts)."; return 1; }
+    rm -f "$(update_marker)"
+    if compose up -d && wait_immich "$old" 10; then
+        ok "Rolled back. Immich ${old} is running again."
+    else
+        err "The files are back, but Immich ${old} does not answer. Restore the VM backup from PBS."
+        return 1
+    fi
+}
+
+update_failed() {
+    echo; err "$1"
+    warn "Rolling back restores the files and the database from just before the update."
+    if confirm "Roll back now?"; then
+        rollback_update
+    else
+        info "Left as it is. Choose menu 5 again to roll back later."
+    fi
+    pause
+}
+
+finish_db_image() { # the -upgrade image is only for converting; go back to the normal one
+    local f="$IMMICH_DIR/docker-compose.yml" major bak
+    major=$(db_image_major "$f")
+    warn "The database still runs on Immich's temporary '-upgrade' image."
+    confirm "Switch to the normal image now (restarts Immich briefly)?" || return 0
+    bak="$f.bak-$(date +%Y%m%d-%H%M%S)"
+    cp "$f" "$bak" && plain_db_image "$bak" > "$f"
+    if compose pull database && compose up -d && wait_db "$major" 5 && wait_immich "$(get_env IMMICH_VERSION)" 10; then
+        ok "The database now uses $(db_image "$f")"
+    else
+        err "That did not work. Putting the previous docker-compose.yml back."
+        cp "$bak" "$f"; compose up -d
+    fi
+}
+
 update_immich() {
     echo
-    [[ -f "$IMMICH_DIR/.env" ]] || { err "Immich not installed."; pause; return; }
-    local cur tag; cur=$(get_env IMMICH_VERSION); tag=$(latest_tag)
+    immich_installed || { err "Immich not installed."; pause; return; }
+    if [[ -f "$(update_marker)" ]]; then
+        local new; read -r _ _ new < "$(update_marker)"
+        info "The previous update (to ${new}) did not finish. Checking whether Immich ${new} works anyway..."
+        if [[ "$(db_image "$IMMICH_DIR/docker-compose.yml")" != *-upgrade* ]] && wait_immich "$new" 1; then
+            rm -f "$(update_marker)"
+            ok "Immich ${new} works, so the update is complete."; pause; return
+        fi
+        update_failed "The previous update was interrupted and never finished."; return
+    fi
+    mountpoint -q "$LIB_MOUNT" || { err "$LIB_MOUNT is not mounted. Fix that first (menu 2)."; pause; return; }
+
+    local f="$IMMICH_DIR/docker-compose.yml" cur tag have want
+    cur=$(get_env IMMICH_VERSION); tag=$(latest_tag)
     [[ -n "$tag" ]] || { err "Could not reach GitHub."; pause; return; }
     info "Installed: ${W}${cur}${N}    Latest: ${W}${tag}${N}"
-    if [[ "$cur" == "$tag" ]]; then ok "Already up to date."; pause; return; fi
+    have=$(db_disk_major)
+    if [[ "$cur" == "$tag" ]]; then
+        want=$(db_image_major "$f")
+        if [[ -n "$have" && -n "$want" && "$have" -lt "$want" ]]; then
+            warn "Immich is at ${tag}, but the database was never converted (PostgreSQL ${have}, needs ${want})."
+        else
+            ok "Already up to date."
+            [[ "$(db_image "$f")" == *-upgrade* && "$have" == "$want" ]] && finish_db_image
+            pause; return
+        fi
+    elif [[ "$cur" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$(printf '%s\n' "$cur" "$tag" | sort -V | tail -1)" == "$cur" ]]; then
+        warn "The installed version is newer than the latest release. Nothing to do."; pause; return
+    fi
+
+    # --- check everything while Immich is still running ---
+    local work; work=$(mktemp -d) || { err "mktemp failed"; pause; return; }
+    curl -fsSL -o "$work/new.yml" "$GH_DL/$tag/docker-compose.yml" \
+        || { err "Download failed. Nothing changed."; rm -rf "$work"; pause; return; }
+    want=$(db_image_major "$work/new.yml")
+    if [[ -z "$have" || -z "$want" ]]; then
+        err "Could not compare database versions (on disk: '${have:-none found}' in $(db_dir), new release: '${want:-unknown}')."
+        err "Nothing changed. Follow Immich's own release notes for this update."
+        rm -rf "$work"; pause; return
+    fi
+    if [[ "$have" -gt "$want" ]]; then
+        err "The database is PostgreSQL ${have}, but ${tag} uses ${want}. It cannot be downgraded. Nothing changed."
+        rm -rf "$work"; pause; return
+    fi
+    local convert=0 d; d=$(db_dir)
+    if [[ "$have" -lt "$want" ]]; then
+        convert=1
+        if [[ -n "$(ls -A "$d/$have.bak" 2>/dev/null)" ]]; then
+            err "$d/$have.bak is left from an earlier conversion and blocks a new one. Move it away first. Nothing changed."
+            rm -rf "$work"; pause; return
+        fi
+    fi
+    # local edits in docker-compose.yml are replaced by the new release's file
+    if [[ "$cur" != "$tag" ]] && curl -fsSL -o "$work/old.yml" "$GH_DL/$cur/docker-compose.yml" 2>/dev/null \
+        && ! diff -q "$work/old.yml" <(plain_db_image "$f") >/dev/null; then
+        echo; warn "docker-compose.yml has been edited. The update replaces it, so these changes are lost:"
+        diff "$work/old.yml" <(plain_db_image "$f") | grep '^[<>]' | sed 's/^/     /'
+        info "Put your own changes in $IMMICH_DIR/docker-compose.override.yml instead; updates leave that file alone."
+    fi
 
     echo
     warn "Before updating:"
     echo "  ${Y}1.${N} Read the release notes — look for 'breaking changes':"
     echo "     ${C}https://github.com/immich-app/immich/releases${N}"
     echo "     (if you skip several versions, read the notes for each one)"
+    [[ "$cur" != "$tag" && "${cur%%.*}" != "${tag%%.*}" ]] && \
+    echo "     ${R}This is a major version change (${cur} -> ${tag}).${N}"
     echo "  ${Y}2.${N} Back up this VM in Proxmox/PBS, so you can roll back."
+    if [[ $convert -eq 1 ]]; then
+        echo
+        info "The database will also be converted: ${W}PostgreSQL ${have} -> ${want}${N} (handled automatically)."
+    fi
+    info "Immich is offline while the database is copied$([[ $convert -eq 1 ]] && echo " and converted")."
     echo
     local a; read -rp "${Y}Type 'update' to continue: ${N}" a
-    [[ "$a" == "update" ]] || { info "Cancelled."; pause; return; }
+    [[ "$a" == "update" ]] || { info "Cancelled."; rm -rf "$work"; pause; return; }
 
-    local ts; ts=$(date +%Y%m%d-%H%M%S)
-    cp "$IMMICH_DIR/.env" "$IMMICH_DIR/.env.bak-$ts"
-    cp "$IMMICH_DIR/docker-compose.yml" "$IMMICH_DIR/docker-compose.yml.bak-$ts"
+    # --- download the images while Immich is still running ---
+    info "Pulling ${tag}..."
+    upgrade_db_image "$work/new.yml" > "$work/upgrade.yml"
+    local files=("$work/new.yml") y; [[ $convert -eq 1 ]] && files+=("$work/upgrade.yml")
+    for y in "${files[@]}"; do
+        (cd "$IMMICH_DIR" && IMMICH_VERSION="$tag" docker compose --project-directory "$IMMICH_DIR" -f "$y" pull) \
+            || { err "Pull failed. Nothing changed, Immich ${cur} is still running."; rm -rf "$work"; pause; return; }
+    done
+    local old_images; old_images=$(compose config --images 2>/dev/null | sort -u)
+
+    local size need p; size=$(du -sk "$d" | awk '{print $1}')
+    need=$((size * (1 + convert) + 2097152))   # copy + converted database + 2 GiB spare
+    for p in "$d" "$(dirname "$d")"; do
+        if [[ $(free_kb "$p") -lt $need ]]; then
+            err "Not enough disk space at $p: $(gib "$(free_kb "$p")") free, $(gib "$need") needed. Nothing changed."
+            info "Menu 9 can delete old database copies."
+            rm -rf "$work"; pause; return
+        fi
+    done
+
+    # --- from here Immich is offline, and the marker makes a rollback possible ---
+    local ts bk; ts=$(date +%Y%m%d-%H%M%S); bk="$d-backup-$ts"
+    cp "$IMMICH_DIR/.env" "$IMMICH_DIR/.env.bak-$ts" && cp "$f" "$f.bak-$ts" \
+        && echo "$ts $cur $tag" > "$(update_marker)" \
+        || { err "Could not back up .env and docker-compose.yml. Nothing changed."; rm -f "$(update_marker)"; rm -rf "$work"; pause; return; }
     ok "Backed up .env and docker-compose.yml (*.bak-$ts)"
 
-    curl -fsSL -o "$IMMICH_DIR/docker-compose.yml.new" "$GH_DL/$tag/docker-compose.yml" \
-        || { err "Download failed — nothing changed."; pause; return; }
-    mv "$IMMICH_DIR/docker-compose.yml.new" "$IMMICH_DIR/docker-compose.yml"
-    set_env IMMICH_VERSION "$tag"
+    info "Stopping Immich and copying the database ($(gib "$size"))..."
+    if ! compose down -t 60 || ! cp -a "$d" "$bk.partial" || ! mv "$bk.partial" "$bk"; then
+        rm -rf "$work"; update_failed "Could not stop Immich or copy the database."; return
+    fi
+    ok "Database copied to $bk"
 
-    info "Pulling ${tag}..."
-    if compose pull && compose up -d; then
-        docker image prune -f >/dev/null
-        ok "Updated to ${tag}."
+    set_env IMMICH_VERSION "$tag"
+    if [[ $convert -eq 1 ]]; then
+        info "Converting the database from PostgreSQL ${have} to ${want}. Do not interrupt this..."
+        cp "$work/upgrade.yml" "$f"
+        if ! compose up -d database || ! wait_db "$want" 120 || [[ "$(db_disk_major)" != "$want" ]]; then
+            rm -rf "$work"; update_failed "The database conversion failed."; return
+        fi
+        ok "Database converted to PostgreSQL ${want}."
+    fi
+    cp "$work/new.yml" "$f"; rm -rf "$work"
+
+    info "Starting Immich ${tag} (the first start can take several minutes)..."
+    if ! compose up -d || ! wait_db "$want" 10 || ! wait_immich "$tag" 30; then
+        update_failed "The update to ${tag} did not work."; return
+    fi
+    rm -f "$(update_marker)"
+
+    # remove the previous version's images, but nothing else on this machine
+    local img new_images; new_images=$(compose config --images 2>/dev/null | sort -u)
+    if [[ -n "$new_images" ]]; then
+        [[ $convert -eq 1 ]] && old_images+=$'\n'"$(db_image "$f" | sed 's/@.*//')-upgrade"
+        while read -r img; do
+            [[ -n "$img" ]] && ! grep -qxF "$img" <<<"$new_images" && docker rmi "$img" >/dev/null 2>&1
+        done <<<"$old_images"
+    fi
+    echo
+    ok "Updated to ${tag}, and Immich answers. Database: PostgreSQL ${want}."
+    compose ps --format "table {{.Name}}\t{{.Status}}"
+    info "The old database is kept in $bk"
+    info "Check your photos for a few days, then free the space with menu 9."
+    pause
+}
+
+# =============================================================================
+# 9) Delete old database copies
+# =============================================================================
+cleanup_db_copies() {
+    echo
+    immich_installed || { err "Immich not installed."; pause; return; }
+    [[ -f "$(update_marker)" ]] && { err "An update is unfinished. Choose menu 5 first."; pause; return; }
+    local d p a list=(); d=$(db_dir)
+    for p in "$d"-backup-[0-9]* "$d"-failed-[0-9]* "$d"/[0-9][0-9].bak; do
+        [[ -d "$p" ]] && list+=("$p")
+    done
+    [[ ${#list[@]} -gt 0 ]] || { ok "No old database copies found."; pause; return; }
+    info "Old database copies made by updates:"
+    du -sh "${list[@]}" | sed 's/^/     /'
+    echo
+    info "Checking that Immich works without them..."
+    wait_immich "$(get_env IMMICH_VERSION)" 1 || { err "Immich does not answer, so nothing is deleted."; pause; return; }
+    warn "This cannot be undone. Open Immich and check your photos first."
+    read -rp "${Y}Type 'delete' to delete ALL the folders above: ${N}" a
+    if [[ "$a" == "delete" ]]; then
+        rm -rf "${list[@]}" && ok "Deleted."
     else
-        err "Update failed. Rolling back files to ${cur}..."
-        cp "$IMMICH_DIR/.env.bak-$ts" "$IMMICH_DIR/.env"
-        cp "$IMMICH_DIR/docker-compose.yml.bak-$ts" "$IMMICH_DIR/docker-compose.yml"
-        compose up -d
-        warn "If Immich still misbehaves: restore the VM backup from PBS."
+        info "Cancelled."
     fi
     pause
 }
@@ -394,7 +679,7 @@ logs() { echo; compose logs --tail=60 immich-server; pause; }
 
 docker_hold() {
     echo
-    if apt-mark showhold | grep -q '^docker-ce$'; then
+    if grep -q '^docker-ce$' < <(apt-mark showhold); then
         info "Docker is HELD (not updated by apt upgrade)."
         if confirm "Release hold and update Docker now?"; then
             warn "Back up the VM first if you haven't."
@@ -419,7 +704,8 @@ startstop() {
     case "$c" in
         1) compose up -d ;;
         2) compose stop ;;
-        3) compose restart ;;
+        # a plain 'restart' ignores changes in .env, so recreate the containers
+        3) compose up -d --force-recreate ;;
     esac
     pause
 }
@@ -447,6 +733,7 @@ menu() {
         echo "  ${C}6${N}) Show Immich logs"
         echo "  ${C}7${N}) Docker update hold / update Docker"
         echo "  ${C}8${N}) Start / stop / restart Immich"
+        echo "  ${C}9${N}) Delete old database copies"
         echo "  ${R}0${N}) Exit"
         echo "${C}-----------------------------------------------------${N}"
         local c; read -rp "Choice: " c
@@ -460,6 +747,7 @@ menu() {
             6) logs ;;
             7) docker_hold ;;
             8) startstop ;;
+            9) cleanup_db_copies ;;
             0) echo; exit 0 ;;
         esac
     done
